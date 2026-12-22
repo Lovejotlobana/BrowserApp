@@ -11,6 +11,15 @@ struct BrowserApp: App {
     }
 }
 
+// MARK: - Byte formatting helper
+
+enum ByteFormat {
+    static func string(_ bytes: Int64) -> String {
+        guard bytes > 0 else { return "0 MB" }
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+}
+
 // MARK: - One browser tab
 
 @MainActor
@@ -36,11 +45,16 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
     @Published var statusMessage: String?
     @Published var downloading = false
     @Published var downloadFailed = false
+    @Published var downloadProgress: Double?
+    @Published var downloadedBytes: Int64 = 0
+    @Published var expectedBytes: Int64 = 0
     @Published var streamURL: URL?
     @Published var playing = false
     @Published var isFullscreen = false
     @Published var activeVideo: PageVideo?
     @Published var videos: [PageVideo] = []
+
+    private var activeDownloadDelegate: DownloadProgressDelegate?
 
     private static let playScript = """
     document.addEventListener('play', function (e) {
@@ -155,6 +169,9 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
             savedToPhotos = false
             statusMessage = nil
             downloadFailed = false
+            downloadProgress = nil
+            downloadedBytes = 0
+            expectedBytes = 0
         }
     }
 
@@ -217,11 +234,19 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
         savedToPhotos = false
         statusMessage = nil
         savedFile = nil
-        defer { downloading = false }
+        downloadProgress = 0
+        downloadedBytes = 0
+        expectedBytes = 0
+        defer {
+            downloading = false
+            downloadProgress = nil
+            activeDownloadDelegate = nil
+        }
 
         do {
             let file: URL
             if url.scheme == "blob" {
+                downloadProgress = nil
                 file = try await exportBlobVideo(url: url)
             } else {
                 let cookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
@@ -237,7 +262,7 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
                     request.setValue(url.absoluteString, forHTTPHeaderField: "Referer")
                 }
 
-                let (temp, response) = try await URLSession.shared.download(for: request)
+                let (temp, response) = try await downloadWithProgress(request: request)
                 guard let http = response as? HTTPURLResponse else {
                     throw URLError(.badServerResponse)
                 }
@@ -258,6 +283,8 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
 
             let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
             let bytes = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            expectedBytes = max(expectedBytes, bytes)
+            downloadedBytes = bytes
             guard bytes > 1024 else {
                 throw NSError(
                     domain: "BrowserApp",
@@ -278,12 +305,41 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
             savedFile = file
             try await PhotoSaver.saveVideo(fileURL: file)
             savedToPhotos = true
-            statusMessage = "Saved to Photos"
+            statusMessage = "Saved to Photos (\(ByteFormat.string(bytes)))"
             return file
         } catch {
             downloadFailed = true
             statusMessage = error.localizedDescription
             return nil
+        }
+    }
+
+    private func downloadWithProgress(request: URLRequest) async throws -> (URL, URLResponse) {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(URL, URLResponse), Error>) in
+            let delegate = DownloadProgressDelegate(
+                onProgress: { [weak self] written, total in
+                    Task { @MainActor in
+                        self?.downloadedBytes = written
+                        self?.expectedBytes = total
+                        if total > 0 {
+                            self?.downloadProgress = min(max(Double(written) / Double(total), 0), 1)
+                        } else {
+                            self?.downloadProgress = nil
+                        }
+                    }
+                },
+                onComplete: { [weak self] result in
+                    Task { @MainActor in
+                        self?.activeDownloadDelegate = nil
+                        continuation.resume(with: result)
+                    }
+                }
+            )
+            self.activeDownloadDelegate = delegate
+            let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+            let task = session.downloadTask(with: request)
+            delegate.session = session
+            task.resume()
         }
     }
 
@@ -298,14 +354,15 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
             return fetch('\(escaped)')
                 .then(r => r.blob())
                 .then(blob => {
-                    if (!blob || blob.size === 0) throw new Error('Blob is empty.');
+                    if (!blob || blob.size === 0) throw new Error('Blob is empty or MSE stream.');
                     if (blob.size > maxBytes) throw new Error('Blob video is too large.');
                     return new Promise((resolve, reject) => {
                         const reader = new FileReader();
-                        reader.onload = () => resolve({
+                        reader.onload = () => resolve(JSON.stringify({
                             dataUrl: String(reader.result || ''),
-                            mime: (blob.type || 'video/mp4').toLowerCase()
-                        });
+                            mime: (blob.type || 'video/mp4').toLowerCase(),
+                            size: blob.size
+                        }));
                         reader.onerror = () => reject(new Error('Failed to read blob.'));
                         reader.readAsDataURL(blob);
                     });
@@ -325,15 +382,26 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
             }
         }
 
-        guard let dict = raw as? [String: Any],
+        guard let jsonString = raw as? String,
+              let jsonData = jsonString.data(using: .utf8),
+              let dict = try JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
               let dataUrl = dict["dataUrl"] as? String,
               let comma = dataUrl.firstIndex(of: ",") else {
-            throw URLError(.cannotDecodeRawData)
+            throw NSError(
+                domain: "BrowserApp",
+                code: 3302,
+                userInfo: [NSLocalizedDescriptionKey: "Blob is a live stream and cannot be exported as a file."]
+            )
         }
+
         let base64 = String(dataUrl[dataUrl.index(after: comma)...])
         guard let data = Data(base64Encoded: base64, options: .ignoreUnknownCharacters), !data.isEmpty else {
             throw URLError(.cannotDecodeRawData)
         }
+
+        let sizeVal = (dict["size"] as? NSNumber)?.int64Value ?? Int64(data.count)
+        expectedBytes = sizeVal
+        downloadedBytes = Int64(data.count)
 
         let mime = (dict["mime"] as? String) ?? "video/mp4"
         let ext = mime.contains("mov") || mime.contains("quicktime") ? "mov" : (mime.contains("webm") ? "webm" : "mp4")
@@ -354,6 +422,49 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
             result = nil
         }
         return result
+    }
+}
+
+private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelegate {
+    var session: URLSession?
+    private let onProgress: (Int64, Int64) -> Void
+    private let onComplete: (Result<(URL, URLResponse), Error>) -> Void
+    private var finished = false
+
+    init(onProgress: @escaping (Int64, Int64) -> Void,
+         onComplete: @escaping (Result<(URL, URLResponse), Error>) -> Void) {
+        self.onProgress = onProgress
+        self.onComplete = onComplete
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        onProgress(totalBytesWritten, totalBytesExpectedToWrite)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        guard !finished else { return }
+        finished = true
+        let response = downloadTask.response ?? URLResponse()
+        let dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dl_\(UUID().uuidString).tmp")
+        try? FileManager.default.removeItem(at: dest)
+        do {
+            try FileManager.default.moveItem(at: location, to: dest)
+            onComplete(.success((dest, response)))
+        } catch {
+            onComplete(.failure(error))
+        }
+        session.finishTasksAndInvalidate()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard !finished, let error else { return }
+        finished = true
+        onComplete(.failure(error))
+        session.finishTasksAndInvalidate()
     }
 }
 
@@ -508,7 +619,12 @@ struct PageView: View {
             Divider()
             VStack(spacing: 12) {
                 if tab.downloading {
-                    ProgressView("Saving to Photos...")
+                    DownloadProgressRow(
+                        progress: tab.downloadProgress,
+                        written: tab.downloadedBytes,
+                        total: tab.expectedBytes,
+                        label: "Downloading to Photos"
+                    )
                 } else if let msg = tab.statusMessage {
                     Text(msg).font(.footnote.bold())
                 } else if let url = tab.videoURL {
@@ -588,6 +704,35 @@ struct PageView: View {
             .tint(.white)
         }
         .background(Color.red.ignoresSafeArea())
+    }
+}
+
+struct DownloadProgressRow: View {
+    let progress: Double?
+    let written: Int64
+    let total: Int64
+    let label: String
+
+    var body: some View {
+        VStack(spacing: 4) {
+            if let progress {
+                ProgressView(label, value: min(max(progress, 0), 1))
+            } else {
+                ProgressView(label)
+            }
+            Text(sizeText).font(.caption2.monospacedDigit())
+        }
+    }
+
+    private var sizeText: String {
+        if total > 0 {
+            let pct = Int((progress ?? 0) * 100)
+            return "\(ByteFormat.string(written)) / \(ByteFormat.string(total)) (\(pct)%)"
+        }
+        if written > 0 {
+            return "\(ByteFormat.string(written)) downloaded"
+        }
+        return "Preparing download..."
     }
 }
 
@@ -842,6 +987,14 @@ struct VideosView: View {
                         Spacer()
                         rowAction(for: video)
                     }
+                }
+                if tab.downloading {
+                    DownloadProgressRow(
+                        progress: tab.downloadProgress,
+                        written: tab.downloadedBytes,
+                        total: tab.expectedBytes,
+                        label: "Downloading video"
+                    )
                 }
             }
             .navigationTitle("Playing Video")

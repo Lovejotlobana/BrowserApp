@@ -2,6 +2,7 @@ import SwiftUI
 import WebKit
 import Combine
 import AVKit
+import Photos
 
 @main
 struct BrowserApp: App {
@@ -31,6 +32,8 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
     @Published var isLoading = false
     @Published var videoURL: URL?            // video file that is playing
     @Published var savedFile: URL?           // finished download
+    @Published var savedToPhotos = false
+    @Published var statusMessage: String?
     @Published var downloading = false
     @Published var downloadFailed = false
     @Published var streamURL: URL?           // HLS playlist the page loaded
@@ -67,7 +70,7 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
     })();
     """
 
-    // Lists every video on the page, including videos inside embedded frames
+    // Lists every video on the page
     private static let listScript = """
     (function () {
         var timer = null;
@@ -181,6 +184,8 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
         isFullscreen = false
         videos = []
         savedFile = nil
+        savedToPhotos = false
+        statusMessage = nil
         downloadFailed = false
     }
 
@@ -212,6 +217,8 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
             && ["mp4", "mov", "m4v"].contains(url?.pathExtension.lowercased() ?? "")
         videoURL = isFile ? url : nil
         savedFile = nil
+        savedToPhotos = false
+        statusMessage = nil
         downloadFailed = false
     }
 
@@ -226,13 +233,16 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
     }
 
     @MainActor
-    func download(_ url: URL) async {
+    @discardableResult
+    func download(_ url: URL) async -> URL? {
         downloading = true
         downloadFailed = false
+        savedToPhotos = false
+        statusMessage = nil
         savedFile = nil
         defer { downloading = false }
+
         do {
-            // Send the page's cookies so signed-in videos still work
             let cookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
             var request = URLRequest(url: url)
             let headers = HTTPCookie.requestHeaderFields(with: cookies)
@@ -245,13 +255,50 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 throw URLError(.badServerResponse)
             }
-            let rawName = url.lastPathComponent.isEmpty ? "video.mp4" : url.lastPathComponent
-            let file = FileManager.default.temporaryDirectory.appendingPathComponent(rawName)
+
+            let ext = url.pathExtension.lowercased()
+            let validExt = ["mp4", "mov", "m4v"].contains(ext) ? ext : "mp4"
+            let baseName = url.deletingPathExtension().lastPathComponent
+            let safeName = baseName.isEmpty ? "video" : baseName
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(safeName).\(validExt)")
+
             try? FileManager.default.removeItem(at: file)
             try FileManager.default.moveItem(at: temp, to: file)
             savedFile = file
+
+            try await saveVideoToPhotos(fileURL: file)
+            savedToPhotos = true
+            statusMessage = "Saved to Photos"
+            return file
         } catch {
             downloadFailed = true
+            statusMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    private func saveVideoToPhotos(fileURL: URL) async throws {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            throw NSError(
+                domain: "BrowserApp",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Allow Photos access in Settings to save videos."]
+            )
+        }
+
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            PHPhotoLibrary.shared().performChanges({
+                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileURL)
+            }, completionHandler: { success, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else if success {
+                    continuation.resume()
+                } else {
+                    continuation.resume(throwing: URLError(.cannotCreateFile))
+                }
+            })
         }
     }
 
@@ -279,7 +326,6 @@ final class BrowserModel: ObservableObject {
 
     var current: Tab? { tabs.first { $0.id == selected } }
 
-    // Ad and tracker companies that are blocked when a page loads from them
     private let blockedDomains = [
         "doubleclick.net", "googlesyndication.com", "googleadservices.com", "adservice.google.com",
         "google-analytics.com", "googletagmanager.com", "adnxs.com", "taboola.com", "outbrain.com",
@@ -301,7 +347,6 @@ final class BrowserModel: ObservableObject {
                 "action": ["type": "block"]
             ]
         }
-        // Hide empty ad boxes left on the page
         list.append([
             "trigger": ["url-filter": ".*"],
             "action": ["type": "css-display-none",
@@ -358,12 +403,12 @@ struct BrowserView: View {
     var body: some View {
         Group {
             if let tab = model.current {
-                PageView(tab: tab, model: model, streams: streams, showTabs: $showTabs, showSaved: $showSaved, showVideos: $showVideos)
+                PageView(tab: tab, model: model, streams: streams, showTabs: $showTabs, showSaved: $showSaved, showVideos:$showVideos)
             }
         }
         .preferredColorScheme(.light)
         .onAppear { overlay.show(FloatingDownload(model: model, streams: streams)) }
-        .sheet(isPresented: $showTabs) { TabsView(model: model, isPresented: $showTabs) }
+        .sheet(isPresented: $showTabs) { TabsView(model: model, isPresented:$showTabs) }
         .sheet(isPresented: $showSaved) { SavedView(streams: streams) }
         .sheet(isPresented: $showVideos) {
             if let tab = model.current { VideosView(tab: tab, streams: streams) }
@@ -390,10 +435,10 @@ struct PageView: View {
             WebContainer(webView: tab.webView).id(tab.id)
             Divider()
             VStack(spacing: 12) {
-                if let file = tab.savedFile {
-                    ShareLink("Save video", item: file)
-                } else if tab.downloading {
-                    ProgressView("Downloading video")
+                if tab.downloading {
+                    ProgressView("Saving to Photos...")
+                } else if let msg = tab.statusMessage {
+                    Text(msg).font(.footnote.bold())
                 } else if let url = tab.videoURL {
                     Button(tab.downloadFailed ? "Download failed. Try again" : "Download video") {
                         Task { await tab.download(url) }
@@ -401,7 +446,7 @@ struct PageView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(.black)
                 } else if tab.playing, let url = tab.streamURL, streams.progress == nil {
-                    Button("Download video") {
+                    Button("Download stream") {
                         Task {
                             let store = tab.webView.configuration.websiteDataStore.httpCookieStore
                             streams.start(url, title: tab.title.isEmpty ? "Video" : tab.title, cookies: await store.allCookies())
@@ -443,358 +488,4 @@ struct PageView: View {
                     }
                     .accessibilityLabel(tab.isLoading ? "Stop" : "Reload")
                     Spacer()
-                    Button { showSaved = true } label: { Image(systemName: "arrow.down.circle") }
-                        .accessibilityLabel("Saved streams")
-                    Spacer()
-                    Button { showVideos = true } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: tab.listed.isEmpty ? "play.rectangle" : "play.rectangle.fill")
-                            Text(tab.listed.isEmpty ? "Videos" : "Videos (\(tab.listed.count))")
-                                .font(.caption.bold())
-                        }
-                    }
-                    .accessibilityLabel("Videos on this page")
-                    Spacer()
-                    Button { showTabs = true } label: {
-                        Text("\(model.tabs.count)")
-                            .font(.footnote.bold())
-                            .frame(minWidth: 22, minHeight: 22)
-                            .overlay(RoundedRectangle(cornerRadius: 5).stroke(lineWidth: 2))
-                    }
-                    .accessibilityLabel("Tabs")
-                }
-                .font(.title3)
-                .padding(.horizontal, 16)
-            }
-            .padding()
-            .foregroundStyle(.white)
-            .tint(.white)
-        }
-        .background(Color.red.ignoresSafeArea())
-    }
-}
-
-struct TabsView: View {
-    @ObservedObject var model: BrowserModel
-    @Binding var isPresented: Bool
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Toggle("Block ads and trackers", isOn: $model.adBlock)
-                Section("Tabs") {
-                    ForEach(model.tabs) { tab in
-                        TabRow(tab: tab, isSelected: tab.id == model.selected,
-                               select: { model.selected = tab.id; isPresented = false },
-                               close: { model.closeTab(tab) })
-                    }
-                }
-            }
-            .navigationTitle("Tabs")
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("New tab") { model.newTab(); isPresented = false }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { isPresented = false }
-                }
-            }
-        }
-    }
-}
-
-struct TabRow: View {
-    @ObservedObject var tab: Tab
-    let isSelected: Bool
-    let select: () -> Void
-    let close: () -> Void
-
-    var body: some View {
-        HStack {
-            VStack(alignment: .leading) {
-                Text(tab.title.isEmpty ? "New tab" : tab.title).lineLimit(1)
-                Text(tab.address).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            }
-            .contentShape(Rectangle())
-            .onTapGesture(perform: select)
-            Spacer()
-            if isSelected { Image(systemName: "checkmark").foregroundStyle(.tint) }
-            Button(action: close) { Image(systemName: "xmark") }
-                .buttonStyle(.borderless)
-                .accessibilityLabel("Close tab")
-        }
-    }
-}
-
-// MARK: - Stream downloads and saved list
-
-final class StreamDownloader: NSObject, ObservableObject, AVAssetDownloadDelegate {
-    @Published var progress: Double?
-    @Published var message: String?
-    @Published var saved = UserDefaults.standard.stringArray(forKey: "streams") ?? []
-    private var location: String?
-
-    private lazy var session = AVAssetDownloadURLSession(
-        configuration: .background(withIdentifier: "streams"),
-        assetDownloadDelegate: self, delegateQueue: .main)
-
-    func start(_ url: URL, title: String, cookies: [HTTPCookie]) {
-        let asset = AVURLAsset(url: url, options: [AVURLAssetHTTPCookiesKey: cookies])
-        guard let task = session.makeAssetDownloadTask(asset: asset, assetTitle: title,
-                                                       assetArtworkData: nil, options: nil) else {
-            message = "This stream can't be downloaded"
-            return
-        }
-        location = nil
-        message = nil
-        progress = 0
-        task.resume()
-    }
-
-    func urlSession(_ session: URLSession, assetDownloadTask: AVAssetDownloadTask, didLoad timeRange: CMTimeRange,
-                    totalTimeRangesLoaded loaded: [NSValue], timeRangeExpectedToLoad expected: CMTimeRange) {
-        let seconds = loaded.reduce(0) { $0 + $1.timeRangeValue.duration.seconds }
-        if expected.duration.seconds > 0 { progress = seconds / expected.duration.seconds }
-    }
-
-    func urlSession(_ session: URLSession, assetDownloadTask: AVAssetDownloadTask, didFinishDownloadingTo url: URL) {
-        location = url.relativePath
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        progress = nil
-        guard error == nil, let location else {
-            message = "Download failed"
-            if let location { try? FileManager.default.removeItem(at: fileURL(location)) }
-            return
-        }
-        saved.append(location)
-        UserDefaults.standard.set(saved, forKey: "streams")
-        message = "Saved for offline viewing"
-    }
-
-    func fileURL(_ path: String) -> URL {
-        URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(path)
-    }
-}
-
-struct SavedView: View {
-    @ObservedObject var streams: StreamDownloader
-
-    var body: some View {
-        NavigationStack {
-            List(streams.saved, id: \.self) { path in
-                NavigationLink(streams.fileURL(path).deletingPathExtension().lastPathComponent) {
-                    VideoPlayer(player: AVPlayer(url: streams.fileURL(path)))
-                }
-            }
-            .navigationTitle("Saved streams")
-        }
-    }
-}
-
-// MARK: - Download button that floats above fullscreen video
-
-final class OverlayWindow: UIWindow {
-    // Touches pass through to the video unless they hit the button
-    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        let view = super.hitTest(point, with: event)
-        return view === rootViewController?.view ? nil : view
-    }
-}
-
-final class Overlay {
-    private var window: UIWindow?
-
-    func show<Content: View>(_ content: Content) {
-        guard window == nil,
-              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first
-        else { return }
-        let host = UIHostingController(rootView: content)
-        host.view.backgroundColor = .clear
-        let overlay = OverlayWindow(windowScene: scene)
-        overlay.rootViewController = host
-        overlay.windowLevel = .alert + 1
-        overlay.backgroundColor = .clear
-        overlay.isHidden = false
-        window = overlay
-    }
-}
-
-struct FloatingDownload: View {
-    @ObservedObject var model: BrowserModel
-    @ObservedObject var streams: StreamDownloader
-
-    var body: some View {
-        if let tab = model.current {
-            FloatingButton(tab: tab, streams: streams)
-        } else {
-            Color.clear
-        }
-    }
-}
-
-struct FloatingButton: View {
-    @ObservedObject var tab: Tab
-    @ObservedObject var streams: StreamDownloader
-
-    var body: some View {
-        VStack {
-            Spacer()
-            HStack {
-                Spacer()
-                if tab.isFullscreen { button }
-            }
-            .padding(.horizontal, 24)
-            Spacer()
-        }
-    }
-
-    @ViewBuilder private var button: some View {
-        if let file = tab.savedFile {
-            ShareLink("Save video", item: file).buttonStyle(.borderedProminent)
-        } else if tab.downloading || streams.progress != nil {
-            ProgressView().padding(12).background(.thinMaterial, in: Capsule())
-        } else if let url = tab.videoURL {
-            Button("Download video") { Task { await tab.download(url) } }
-                .buttonStyle(.borderedProminent)
-        } else if let url = tab.streamURL {
-            Button("Download video") {
-                Task {
-                    let store = tab.webView.configuration.websiteDataStore.httpCookieStore
-                    streams.start(url, title: tab.title.isEmpty ? "Video" : tab.title, cookies: await store.allCookies())
-                }
-            }
-            .buttonStyle(.borderedProminent)
-        }
-    }
-}
-
-// MARK: - Videos found on the page
-
-struct PageVideo: Identifiable {
-    enum Kind { case file, stream, blob, other }
-    let url: URL
-    let title: String
-    var id: String { url.absoluteString }
-
-    var kind: Kind {
-        if url.scheme == "blob" { return .blob }
-        let ext = url.pathExtension.lowercased()
-        if ext == "m3u8" { return .stream }
-        if ["mp4", "mov", "m4v"].contains(ext) { return .file }
-        return .other
-    }
-}
-
-struct VideosView: View {
-    @ObservedObject var tab: Tab
-    @ObservedObject var streams: StreamDownloader
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var activeID: String?
-    @State private var savedByID: [String: URL] = [:]
-    @State private var failedIDs: Set<String> = []
-
-    var body: some View {
-        NavigationStack {
-            List {
-                if let done = streams.progress {
-                    ProgressView("Downloading stream", value: min(done, 1))
-                }
-                if let message = streams.message {
-                    Text(message).font(.footnote)
-                }
-                if tab.listed.isEmpty {
-                    Text("No videos found on this page yet. Start the video, then open this list again.")
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(tab.listed) { video in
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(video.title).lineLimit(2)
-                            Text(statusLabel(for: video))
-                                .font(.caption)
-                                .foregroundStyle(failedIDs.contains(video.id) ? .red : .secondary)
-                        }
-                        Spacer()
-                        rowAction(for: video)
-                    }
-                }
-            }
-            .navigationTitle("Videos")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func rowAction(for video: PageVideo) -> some View {
-        if let file = savedByID[video.id] {
-            ShareLink(item: file) {
-                Image(systemName: "square.and.arrow.up.circle.fill")
-                    .font(.title2)
-            }
-            .buttonStyle(.borderless)
-            .accessibilityLabel("Save \(video.title)")
-        } else if activeID == video.id && tab.downloading {
-            ProgressView()
-        } else {
-            Button("Download") {
-                start(video)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(.red)
-            .disabled(!canDownload(video) || activeID != nil)
-        }
-    }
-
-    private func canDownload(_ video: PageVideo) -> Bool {
-        switch video.kind {
-        case .file, .stream: return true
-        case .blob: return tab.streamURL != nil
-        case .other: return false
-        }
-    }
-
-    private func statusLabel(for video: PageVideo) -> String {
-        if failedIDs.contains(video.id) { return "Download failed" }
-        switch video.kind {
-        case .file: return "Direct video file"
-        case .stream: return "HLS stream"
-        case .blob: return tab.streamURL != nil ? "HLS stream (via page)" : "Protected blob (no stream URL)"
-        case .other: return "Unsupported format"
-        }
-    }
-
-    private func start(_ video: PageVideo) {
-        failedIDs.remove(video.id)
-        switch video.kind {
-        case .file:
-            activeID = video.id
-            Task {
-                await tab.download(video.url)
-                if let file = tab.savedFile, !tab.downloadFailed {
-                    savedByID[video.id] = file
-                } else {
-                    failedIDs.insert(video.id)
-                }
-                activeID = nil
-            }
-        case .stream:
-            startStream(video.url, video.title)
-        case .blob:
-            if let url = tab.streamURL { startStream(url, video.title) }
-        case .other:
-            break
-        }
-    }
-
-    private func startStream(_ url: URL, _ title: String) {
-        Task {
-            let store = tab.webView.configuration.websiteDataStore.httpCookieStore
-            streams.start(url, title: title, cookies: await store.allCookies())
-        }
-    }
-}
+                    Button { showSaved = true

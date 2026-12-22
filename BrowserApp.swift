@@ -67,23 +67,29 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
     })();
     """
 
-    // Lists every video on the page, including videos inside embedded frames
+    // Lists every video on the page, including videos inside same-origin embedded frames
     private static let listScript = """
     (function () {
         var timer = null;
         function nameOf(u) {
             try { return decodeURIComponent(new URL(u).pathname.split('/').pop()); } catch (e) { return ''; }
         }
-        function scan() {
-            var found = [];
-            document.querySelectorAll('video').forEach(function (v) {
-                var src = v.currentSrc || v.src || '';
-                if (!src) { var s = v.querySelector('source'); if (s) src = s.src; }
+        function collectFrom(doc, results) {
+            doc.querySelectorAll('video').forEach(function (v) {
+                var s = v.querySelector('source');
+                var src = v.currentSrc || v.src || (s && s.src) || v.getAttribute('data-src') || '';
                 if (!src) return;
                 var title = v.getAttribute('title') || v.getAttribute('aria-label')
-                    || (src.indexOf('blob:') === 0 ? '' : nameOf(src)) || document.title;
-                found.push({ url: src, title: title });
+                    || (src.indexOf('blob:') === 0 ? '' : nameOf(src)) || doc.title || document.title;
+                results.push({ url: src, title: title });
             });
+            doc.querySelectorAll('iframe').forEach(function (f) {
+                try { if (f.contentDocument) collectFrom(f.contentDocument, results); } catch (e) {}
+            });
+        }
+        function scan() {
+            var found = [];
+            collectFrom(document, found);
             if (found.length) window.webkit.messageHandlers.videos.postMessage(found);
         }
         function later() {
@@ -136,6 +142,34 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
         webView.publisher(for: \.canGoForward).assign(to: &$canGoForward)
         webView.publisher(for: \.isLoading).assign(to: &$isLoading)
         webView.publisher(for: \.title).map { $0 ?? "" }.assign(to: &$title)
+    }
+
+    // Forces an immediate scan of the current page and same-origin iframes
+    func refreshVideos() {
+        let script = """
+        (function () {
+            function nameOf(u) {
+                try { return decodeURIComponent(new URL(u).pathname.split('/').pop()); } catch (e) { return ''; }
+            }
+            function collectFrom(doc, results) {
+                doc.querySelectorAll('video').forEach(function (v) {
+                    var s = v.querySelector('source');
+                    var src = v.currentSrc || v.src || (s && s.src) || v.getAttribute('data-src') || '';
+                    if (!src) return;
+                    var title = v.getAttribute('title') || v.getAttribute('aria-label')
+                        || (src.indexOf('blob:') === 0 ? '' : nameOf(src)) || doc.title || document.title;
+                    results.push({ url: src, title: title });
+                });
+                doc.querySelectorAll('iframe').forEach(function (f) {
+                    try { if (f.contentDocument) collectFrom(f.contentDocument, results); } catch (e) {}
+                });
+            }
+            var found = [];
+            collectFrom(document, found);
+            if (found.length) window.webkit.messageHandlers.videos.postMessage(found);
+        })();
+        """
+        webView.evaluateJavaScript(script, completionHandler: nil)
     }
 
     // Turns on or off the ad blocking rules for this tab
@@ -192,7 +226,8 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
         if message.name == "videos" {
             for item in (message.body as? [[String: String]]) ?? [] {
                 guard let text = item["url"], let url = URL(string: text) else { continue }
-                addVideo(PageVideo(url: url, title: item["title"] ?? "Video"))
+                let rawTitle = (item["title"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                addVideo(PageVideo(url: url, title: rawTitle.isEmpty ? "Video" : rawTitle))
             }
             return
         }
@@ -228,14 +263,23 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
     func download(_ url: URL) async {
         downloading = true
         downloadFailed = false
+        savedFile = nil
         defer { downloading = false }
         do {
-            // Send the page's cookies so signed-in videos still work
             let cookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
-            cookies.forEach { HTTPCookieStorage.shared.setCookie($0) }
-            let (temp, response) = try await URLSession.shared.download(from: url)
-            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
-            let file = FileManager.default.temporaryDirectory.appendingPathComponent(url.lastPathComponent)
+            var request = URLRequest(url: url)
+            let headers = HTTPCookie.requestHeaderFields(with: cookies)
+            for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
+            if let ua = webView.value(forKey: "userAgent") as? String {
+                request.setValue(ua, forHTTPHeaderField: "User-Agent")
+            }
+
+            let (temp, response) = try await URLSession.shared.download(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                throw URLError(.badServerResponse)
+            }
+            let rawName = url.lastPathComponent.isEmpty ? "video.mp4" : url.lastPathComponent
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent(rawName)
             try? FileManager.default.removeItem(at: file)
             try FileManager.default.moveItem(at: temp, to: file)
             savedFile = file
@@ -436,8 +480,15 @@ struct PageView: View {
                     Button { showSaved = true } label: { Image(systemName: "arrow.down.circle") }
                         .accessibilityLabel("Saved streams")
                     Spacer()
-                    Button { showVideos = true } label: {
-                        Image(systemName: tab.listed.isEmpty ? "play.rectangle" : "play.rectangle.fill")
+                    Button {
+                        tab.refreshVideos()
+                        showVideos = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: tab.listed.isEmpty ? "play.rectangle" : "play.rectangle.fill")
+                            Text(tab.listed.isEmpty ? "Videos" : "Videos (\(tab.listed.count))")
+                                .font(.caption.bold())
+                        }
                     }
                     .accessibilityLabel("Videos on this page")
                     Spacer()
@@ -450,7 +501,7 @@ struct PageView: View {
                     .accessibilityLabel("Tabs")
                 }
                 .font(.title3)
-                .padding(.horizontal, 24)
+                .padding(.horizontal, 16)
             }
             .padding()
             .foregroundStyle(.white)
@@ -678,38 +729,66 @@ struct VideosView: View {
     @ObservedObject var streams: StreamDownloader
     @Environment(\.dismiss) private var dismiss
 
+    @State private var activeID: String?
+    @State private var savedByID: [String: URL] = [:]
+    @State private var failedIDs: Set<String> = []
+
     var body: some View {
         NavigationStack {
             List {
-                if let file = tab.savedFile { ShareLink("Save downloaded video", item: file) }
-                if tab.downloading { ProgressView("Downloading video") }
-                if let done = streams.progress { ProgressView("Downloading stream", value: min(done, 1)) }
-                if let message = streams.message { Text(message).font(.footnote) }
-                if tab.downloadFailed { Text("Download failed").font(.footnote) }
+                if let done = streams.progress {
+                    ProgressView("Downloading stream", value: min(done, 1))
+                }
+                if let message = streams.message {
+                    Text(message).font(.footnote)
+                }
                 if tab.listed.isEmpty {
-                    Text("No videos found on this page yet. Start the video, then open this list again.")
+                    Text("No videos found on this page yet. Start the video or tap Scan.")
                         .foregroundStyle(.secondary)
                 }
                 ForEach(tab.listed) { video in
-                    HStack {
-                        VStack(alignment: .leading) {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
                             Text(video.title).lineLimit(2)
-                            Text(label(video)).font(.caption).foregroundStyle(.secondary)
+                            Text(statusLabel(for: video))
+                                .font(.caption)
+                                .foregroundStyle(failedIDs.contains(video.id) ? .red : .secondary)
                         }
                         Spacer()
-                        Button { start(video) } label: {
-                            Image(systemName: "arrow.down.circle.fill").font(.title2)
-                        }
-                        .buttonStyle(.borderless)
-                        .disabled(!canDownload(video))
-                        .accessibilityLabel("Download")
+                        rowAction(for: video)
                     }
                 }
             }
             .navigationTitle("Videos")
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Scan") { tab.refreshVideos() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func rowAction(for video: PageVideo) -> some View {
+        if let file = savedByID[video.id] {
+            ShareLink(item: file) {
+                Image(systemName: "square.and.arrow.up.circle.fill")
+                    .font(.title2)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Save \(video.title)")
+        } else if activeID == video.id && tab.downloading {
+            ProgressView()
+        } else {
+            Button("Download") {
+                start(video)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.red)
+            .disabled(!canDownload(video) || activeID != nil)
         }
     }
 
@@ -721,21 +800,36 @@ struct VideosView: View {
         }
     }
 
-    private func label(_ video: PageVideo) -> String {
+    private func statusLabel(for video: PageVideo) -> String {
+        if failedIDs.contains(video.id) { return "Download failed" }
         switch video.kind {
-        case .file: return "Video file"
-        case .stream: return "Stream"
-        case .blob: return tab.streamURL != nil ? "Stream" : "Can't be downloaded"
-        case .other: return "Can't be downloaded"
+        case .file: return "Direct video file"
+        case .stream: return "HLS stream"
+        case .blob: return tab.streamURL != nil ? "HLS stream (via page)" : "Protected blob (no stream URL)"
+        case .other: return "Unsupported format"
         }
     }
 
     private func start(_ video: PageVideo) {
+        failedIDs.remove(video.id)
         switch video.kind {
-        case .file: Task { await tab.download(video.url) }
-        case .stream: startStream(video.url, video.title)
-        case .blob: if let url = tab.streamURL { startStream(url, video.title) }
-        case .other: break
+        case .file:
+            activeID = video.id
+            Task {
+                await tab.download(video.url)
+                if let file = tab.savedFile, !tab.downloadFailed {
+                    savedByID[video.id] = file
+                } else {
+                    failedIDs.insert(video.id)
+                }
+                activeID = nil
+            }
+        case .stream:
+            startStream(video.url, video.title)
+        case .blob:
+            if let url = tab.streamURL { startStream(url, video.title) }
+        case .other:
+            break
         }
     }
 

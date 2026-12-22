@@ -1,9 +1,24 @@
 workflows:
-
-    sample-workflow:
-
-        name: Codemagic Sample Workflow
-
-        max_build_duration: 120
-
-        instance_type: mac_mini_m2
+  browser:
+    name: Browser
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    scripts:
+      - name: Generate project
+        script: |
+          brew install xcodegen
+          xcodegen generate
+      - name: Build for iPhone
+        script: |
+          xcodebuild -project Browser.xcodeproj -scheme Browser -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/Browser.app Payload/
+          zip -r Browser.ipa Payload
+      - name: Build for simulator
+        script: |
+          xcodebuild -project Browser.xcodeproj -scheme Browser -configuration Release -sdk iphonesimulator -derivedDataPath simbuild CODE_SIGNING_ALLOWED=NO build
+          cd simbuild/Build/Products/Release-iphonesimulator
+          zip -r "$CM_BUILD_DIR/BrowserSim.zip" Browser.app
+    artifacts:
+      - Browser.ipa
+      - BrowserSim.zip

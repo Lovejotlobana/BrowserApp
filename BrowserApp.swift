@@ -67,29 +67,23 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
     })();
     """
 
-    // Lists every video on the page, including videos inside same-origin embedded frames
+    // Lists every video on the page, including videos inside embedded frames
     private static let listScript = """
     (function () {
         var timer = null;
         function nameOf(u) {
             try { return decodeURIComponent(new URL(u).pathname.split('/').pop()); } catch (e) { return ''; }
         }
-        function collectFrom(doc, results) {
-            doc.querySelectorAll('video').forEach(function (v) {
-                var s = v.querySelector('source');
-                var src = v.currentSrc || v.src || (s && s.src) || v.getAttribute('data-src') || '';
-                if (!src) return;
-                var title = v.getAttribute('title') || v.getAttribute('aria-label')
-                    || (src.indexOf('blob:') === 0 ? '' : nameOf(src)) || doc.title || document.title;
-                results.push({ url: src, title: title });
-            });
-            doc.querySelectorAll('iframe').forEach(function (f) {
-                try { if (f.contentDocument) collectFrom(f.contentDocument, results); } catch (e) {}
-            });
-        }
         function scan() {
             var found = [];
-            collectFrom(document, found);
+            document.querySelectorAll('video').forEach(function (v) {
+                var src = v.currentSrc || v.src || '';
+                if (!src) { var s = v.querySelector('source'); if (s) src = s.src; }
+                if (!src) return;
+                var title = v.getAttribute('title') || v.getAttribute('aria-label')
+                    || (src.indexOf('blob:') === 0 ? '' : nameOf(src)) || document.title;
+                found.push({ url: src, title: title });
+            });
             if (found.length) window.webkit.messageHandlers.videos.postMessage(found);
         }
         function later() {
@@ -142,34 +136,6 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
         webView.publisher(for: \.canGoForward).assign(to: &$canGoForward)
         webView.publisher(for: \.isLoading).assign(to: &$isLoading)
         webView.publisher(for: \.title).map { $0 ?? "" }.assign(to: &$title)
-    }
-
-    // Forces an immediate scan of the current page and same-origin iframes
-    func refreshVideos() {
-        let script = """
-        (function () {
-            function nameOf(u) {
-                try { return decodeURIComponent(new URL(u).pathname.split('/').pop()); } catch (e) { return ''; }
-            }
-            function collectFrom(doc, results) {
-                doc.querySelectorAll('video').forEach(function (v) {
-                    var s = v.querySelector('source');
-                    var src = v.currentSrc || v.src || (s && s.src) || v.getAttribute('data-src') || '';
-                    if (!src) return;
-                    var title = v.getAttribute('title') || v.getAttribute('aria-label')
-                        || (src.indexOf('blob:') === 0 ? '' : nameOf(src)) || doc.title || document.title;
-                    results.push({ url: src, title: title });
-                });
-                doc.querySelectorAll('iframe').forEach(function (f) {
-                    try { if (f.contentDocument) collectFrom(f.contentDocument, results); } catch (e) {}
-                });
-            }
-            var found = [];
-            collectFrom(document, found);
-            if (found.length) window.webkit.messageHandlers.videos.postMessage(found);
-        })();
-        """
-        webView.evaluateJavaScript(script, completionHandler: nil)
     }
 
     // Turns on or off the ad blocking rules for this tab
@@ -266,6 +232,7 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
         savedFile = nil
         defer { downloading = false }
         do {
+            // Send the page's cookies so signed-in videos still work
             let cookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
             var request = URLRequest(url: url)
             let headers = HTTPCookie.requestHeaderFields(with: cookies)
@@ -305,7 +272,7 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
 final class BrowserModel: ObservableObject {
     @Published var tabs: [Tab] = []
     @Published var selected: UUID?
-    @Published var adBlock = true {
+    @Published var adBlock = false {
         didSet { applyRules(); current?.webView.reload() }
     }
     private var rules: WKContentRuleList?
@@ -345,7 +312,6 @@ final class BrowserModel: ObservableObject {
         rules = try? await WKContentRuleListStore.default().compileContentRuleList(
             forIdentifier: "ads", encodedContentRuleList: json)
         applyRules()
-        current?.webView.reload()
     }
 
     private func applyRules() {
@@ -480,10 +446,7 @@ struct PageView: View {
                     Button { showSaved = true } label: { Image(systemName: "arrow.down.circle") }
                         .accessibilityLabel("Saved streams")
                     Spacer()
-                    Button {
-                        tab.refreshVideos()
-                        showVideos = true
-                    } label: {
+                    Button { showVideos = true } label: {
                         HStack(spacing: 4) {
                             Image(systemName: tab.listed.isEmpty ? "play.rectangle" : "play.rectangle.fill")
                             Text(tab.listed.isEmpty ? "Videos" : "Videos (\(tab.listed.count))")
@@ -743,7 +706,7 @@ struct VideosView: View {
                     Text(message).font(.footnote)
                 }
                 if tab.listed.isEmpty {
-                    Text("No videos found on this page yet. Start the video or tap Scan.")
+                    Text("No videos found on this page yet. Start the video, then open this list again.")
                         .foregroundStyle(.secondary)
                 }
                 ForEach(tab.listed) { video in
@@ -761,12 +724,7 @@ struct VideosView: View {
             }
             .navigationTitle("Videos")
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("Scan") { tab.refreshVideos() }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
-                }
+                ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
             }
         }
     }

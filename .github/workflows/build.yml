@@ -1,0 +1,6 @@
+      - run: xcodebuild -project Browser.xcodeproj -scheme Browser -configuration Release -sdk iphonesimulator -derivedDataPath simbuild CODE_SIGNING_ALLOWED=NO build
+      - run: cd simbuild/Build/Products/Release-iphonesimulator && zip -r "$GITHUB_WORKSPACE/BrowserSim.zip" Browser.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Browser-simulator
+          path: BrowserSim.zip

@@ -250,10 +250,22 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
                 if let ua = webView.customUserAgent, !ua.isEmpty {
                     request.setValue(ua, forHTTPHeaderField: "User-Agent")
                 }
+                if let pageURL = webView.url?.absoluteString, !pageURL.isEmpty {
+                    request.setValue(pageURL, forHTTPHeaderField: "Referer")
+                } else {
+                    request.setValue(url.absoluteString, forHTTPHeaderField: "Referer")
+                }
 
                 let (temp, response) = try await URLSession.shared.download(for: request)
-                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                guard let http = response as? HTTPURLResponse else {
                     throw URLError(.badServerResponse)
+                }
+                guard (200...299).contains(http.statusCode) else {
+                    throw NSError(
+                        domain: "BrowserApp",
+                        code: http.statusCode,
+                        userInfo: [NSLocalizedDescriptionKey: "Server returned HTTP \(http.statusCode)"]
+                    )
                 }
 
                 let ext = url.pathExtension.lowercased()

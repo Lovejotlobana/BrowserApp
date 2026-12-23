@@ -127,6 +127,7 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
     @Published var videos: [PageVideo] = []
 
     private var activeDownloadDelegate: DownloadProgressDelegate?
+    private var videoFrame: WKFrameInfo?
 
     private static let playScript = """
     document.addEventListener('play', function (e) {
@@ -171,14 +172,48 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
                 }
             } catch (e) {}
         }
+        function found(u) {
+            if (!u || seen.has(u) || u.indexOf('http') !== 0) return;
+            seen.add(u);
+            window.webkit.messageHandlers.stream.postMessage(u);
+        }
+        function isPlaylist(type, start) {
+            return (type || '').toLowerCase().includes('mpegurl') || (start || '').startsWith('#EXTM3U');
+        }
         const oldFetch = window.fetch;
         window.fetch = function (input) {
             report(input && input.url ? input.url : input);
-            return oldFetch.apply(this, arguments);
+            return oldFetch.apply(this, arguments).then(function (res) {
+                try {
+                    const type = res.headers.get('content-type');
+                    if (isPlaylist(type, '')) {
+                        found(res.url);
+                    } else if (res.body) {
+                        const reader = res.clone().body.getReader();
+                        reader.read().then(function (part) {
+                            const head = part.value ? String.fromCharCode.apply(null, part.value.slice(0, 7)) : '';
+                            if (isPlaylist(type, head)) found(res.url);
+                            reader.cancel();
+                        }).catch(function () {});
+                    }
+                } catch (e) {}
+                return res;
+            });
         };
         const oldOpen = XMLHttpRequest.prototype.open;
         XMLHttpRequest.prototype.open = function (method, u) {
             report(u);
+            this.addEventListener('load', function () {
+                try {
+                    let head = '';
+                    if (this.responseType === '' || this.responseType === 'text') {
+                        head = this.responseText.slice(0, 7);
+                    } else if (this.responseType === 'arraybuffer') {
+                        head = String.fromCharCode.apply(null, new Uint8Array(this.response.slice(0, 7)));
+                    }
+                    if (isPlaylist(this.getResponseHeader('content-type'), head)) found(this.responseURL);
+                } catch (e) {}
+            });
             return oldOpen.apply(this, arguments);
         };
         function scanResources() {
@@ -248,6 +283,7 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
             videoURL = nil
             streamURL = nil
             activeVideo = nil
+            videoFrame = nil
             playing = false
             isFullscreen = false
             videos = []
@@ -264,6 +300,7 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
     nonisolated func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         let name = message.name
         let body = message.body
+        let frame = message.frameInfo
         MainActor.assumeIsolated {
             if name == "fullscreen" {
                 isFullscreen = (body as? Bool) ?? false
@@ -288,6 +325,7 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
             }
 
             playing = true
+            videoFrame = frame
             if let url = rawURL {
                 let video = PageVideo(url: url, title: rawTitle)
                 activeVideo = video
@@ -344,7 +382,7 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
         do {
             let file: URL
             if url.scheme == "blob" {
-                if let streamURL, streamURL.absoluteString.lowercased().contains(".m3u8") {
+                if let streamURL, !streamURL.absoluteString.lowercased().contains(".mpd") {
                     onStartStream?(streamURL, label)
                     statusMessage = "Blob uses HLS; started stream download"
                     return nil
@@ -361,7 +399,7 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
                     throw NSError(
                         domain: "BrowserApp",
                         code: 3302,
-                        userInfo: [NSLocalizedDescriptionKey: "Blob stream cannot be exported directly (Load failed). No manifest found."]
+                        userInfo: [NSLocalizedDescriptionKey: "Blob stream cannot be exported directly (\(error.localizedDescription)). No manifest found."]
                     )
                 }
             } else {
@@ -491,7 +529,7 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
         let raw = try await webView.callAsyncJavaScript(
             js,
             arguments: ["blobUrl": url.absoluteString],
-            in: nil,
+            in: videoFrame,
             contentWorld: .page
         )
 
@@ -1291,7 +1329,7 @@ struct VideosView: View {
         case .stream:
             startStream(video.url, video.title)
         case .blob:
-            if let streamURL = tab.streamURL, streamURL.absoluteString.lowercased().contains(".m3u8") {
+            if let streamURL = tab.streamURL, !streamURL.absoluteString.lowercased().contains(".mpd") {
                 startStream(streamURL, video.title)
             } else {
                 runDownload(video)

@@ -739,6 +739,17 @@ final class BrowserModel: ObservableObject {
                 "action": ["type": "block"]
             ]
         }
+        // Large maintained ad-server list; the built-in rules still work if this fails.
+        for domain in await fetchAdDomains() {
+            let escaped = domain.replacingOccurrences(of: ".", with: "\\.")
+            list.append([
+                "trigger": [
+                    "url-filter": "^https?://([^/]+\\.)?" + escaped + "[:/]",
+                    "load-type": ["third-party"]
+                ],
+                "action": ["type": "block"]
+            ])
+        }
         for path in blockedPathPatterns {
             list.append([
                 "trigger": [
@@ -763,9 +774,29 @@ final class BrowserModel: ObservableObject {
         ])
         guard let data = try? JSONSerialization.data(withJSONObject: list),
               let json = String(data: data, encoding: .utf8) else { return }
-        rules = try? await WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "ads_v2", encodedContentRuleList: json)
-        applyRules()
+        do {
+            rules = try await WKContentRuleListStore.default().compileContentRuleList(
+                forIdentifier: "ads_v3", encodedContentRuleList: json)
+            applyRules()
+            if adBlock { current?.webView.reload() }
+        } catch {
+            print("Ad block rules failed to compile: \(error)")
+        }
+    }
+
+    private func fetchAdDomains() async -> [String] {
+        let address = "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=nohtml&showintro=0&mimetype=plaintext"
+        guard let url = URL(string: address),
+              let (data, response) = try? await URLSession.shared.data(from: url),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let text = String(data: data, encoding: .utf8) else {
+            print("Ad domain list could not be loaded")
+            return []
+        }
+        let allowed = Set("abcdefghijklmnopqrstuvwxyz0123456789.-")
+        return text.split(whereSeparator: \.isNewline)
+            .map(String.init)
+            .filter { $0.contains(".") && $0.allSatisfy { allowed.contains($0) } }
     }
 
     private func applyRules() {

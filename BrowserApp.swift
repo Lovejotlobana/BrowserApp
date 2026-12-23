@@ -47,6 +47,14 @@ final class BookmarkStore: ObservableObject {
     init() {
         load()
         seedDefaultBookmarkIfNeeded()
+        seedTestStreamIfNeeded()
+    }
+
+    private func seedTestStreamIfNeeded() {
+        let key = "bookmarks_seeded_muxtest_v1"
+        guard !UserDefaults.standard.bool(forKey: key) else { return }
+        add(title: "Mux HLS test stream", url: "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8")
+        UserDefaults.standard.set(true, forKey: key)
     }
 
     func add(title: String, url: String) {
@@ -1078,6 +1086,10 @@ final class StreamDownloader: NSObject, ObservableObject, AVAssetDownloadDelegat
         assetDownloadDelegate: self, delegateQueue: .main)
 
     func start(_ url: URL, title: String, cookies: [HTTPCookie]) {
+        #if targetEnvironment(simulator)
+        message = "Stream downloads need a real iPhone, not the Simulator"
+        return
+        #else
         let asset = AVURLAsset(url: url, options: [AVURLAssetHTTPCookiesKey: cookies])
         guard let task = session.makeAssetDownloadTask(asset: asset, assetTitle: title,
                                                        assetArtworkData: nil, options: nil) else {
@@ -1088,6 +1100,7 @@ final class StreamDownloader: NSObject, ObservableObject, AVAssetDownloadDelegat
         message = nil
         progress = 0
         task.resume()
+        #endif
     }
 
     func urlSession(_ session: URLSession, assetDownloadTask: AVAssetDownloadTask, didLoad timeRange: CMTimeRange,
@@ -1103,7 +1116,7 @@ final class StreamDownloader: NSObject, ObservableObject, AVAssetDownloadDelegat
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         progress = nil
         guard error == nil, let location else {
-            message = "Download failed"
+            message = "Download failed: \(error?.localizedDescription ?? "no file was saved")"
             if let location { try? FileManager.default.removeItem(at: fileURL(location)) }
             return
         }
